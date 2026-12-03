@@ -480,7 +480,8 @@ float SampleSpotShadow(int light_row, highp vec3 world_pos, vec3 normal) {
   return lit / 9.0;
 }
 
-// Number of ring taps around the center for the point-shadow PCF.
+// Number of ring taps around the center for the point-shadow PCF (unrolled in
+// SamplePointShadow: four on the axes, four on the diagonals).
 #define POINT_PCF_RING 8
 
 // One shadow comparison tap for a point-light cube face: places the face-local
@@ -546,17 +547,34 @@ float SamplePointShadow(int light_row, highp vec3 world_pos, vec3 normal) {
   // Penumbra radius in face-UV (resolution-independent). softness 0 = hard.
   highp float radius = p4.w * 0.004;
 
-  float lit = PointShadowTap(uv, origin, extent, qx, qy, half_texel, receiver);
-  // A per-fragment rotation hides the ring pattern as a smooth edge.
+  // A per-fragment rotation hides the ring pattern as a smooth edge. The ring
+  // is eight taps 45 degrees apart, so one cosine and sine place all of them
+  // (as for a spot, SampleSpotShadow).
   highp float noise = fract(
       52.9829189 *
       fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
   float base = noise * 6.28318530718;
-  for (int i = 0; i < POINT_PCF_RING; i++) {
-    float angle = base + float(i) * (6.28318530718 / float(POINT_PCF_RING));
-    lit += PointShadowTap(uv + vec2(cos(angle), sin(angle)) * radius, origin,
-                          extent, qx, qy, half_texel, receiver);
+  highp vec2 r = vec2(cos(base), sin(base)) * radius;
+  highp vec2 d = vec2(r.x - r.y, r.x + r.y) * 0.70710678;
+  // The center and the four axis taps first. Most fragments are fully lit or
+  // fully shadowed, so the diagonal taps only run where these disagree.
+  float lit =
+      PointShadowTap(uv, origin, extent, qx, qy, half_texel, receiver) +
+      PointShadowTap(uv + r, origin, extent, qx, qy, half_texel, receiver) +
+      PointShadowTap(uv - r, origin, extent, qx, qy, half_texel, receiver) +
+      PointShadowTap(uv + vec2(-r.y, r.x), origin, extent, qx, qy, half_texel,
+                     receiver) +
+      PointShadowTap(uv + vec2(r.y, -r.x), origin, extent, qx, qy, half_texel,
+                     receiver);
+  if (lit < 0.5 || lit > 4.5) {
+    return lit * 0.2;
   }
+  lit += PointShadowTap(uv + d, origin, extent, qx, qy, half_texel, receiver) +
+         PointShadowTap(uv - d, origin, extent, qx, qy, half_texel, receiver) +
+         PointShadowTap(uv + vec2(-d.y, d.x), origin, extent, qx, qy,
+                        half_texel, receiver) +
+         PointShadowTap(uv + vec2(d.y, -d.x), origin, extent, qx, qy,
+                        half_texel, receiver);
   return lit / float(POINT_PCF_RING + 1);
 }
 #endif

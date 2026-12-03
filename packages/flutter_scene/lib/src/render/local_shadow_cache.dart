@@ -16,11 +16,6 @@ class LocalShadowCacheEntry {
   /// [LocalShadowCache.plan] so the planning logic stays GPU-free).
   final List<gpu.Texture?> tiles = [];
 
-  /// The depth attachment the light's tiles render with. Kept with the tiles
-  /// for as long as they live, as backends cache a framebuffer per color
-  /// texture (see [DirectionalShadowCache.tileDepth]).
-  gpu.Texture? tileDepth;
-
   /// The tile edge the textures were made at; a new edge (a new resolution,
   /// or the atlas halving local shadows to fit) makes them afresh.
   int tileSize = 0;
@@ -53,7 +48,11 @@ class LocalShadowCachePlan {
     required this.spots,
     required this.points,
     required this.refreshes,
+    required this.cache,
   });
+
+  /// The cache that made this plan (owns the tiles' depth and spare tiles).
+  final LocalShadowCache cache;
 
   /// Per spot slot, its cache entry or null.
   final List<LocalShadowCacheEntry?> spots;
@@ -88,6 +87,41 @@ class LocalShadowCache {
   final Map<Object, LocalShadowCacheEntry> _entries = {};
   int _frame = 0;
 
+  // Tile textures of released entries, by edge, for the next light to cast
+  // (the lights given shadows change as the camera walks). Every refresh
+  // clears a tile, so any tile of an edge serves any light.
+  final Map<int, List<gpu.Texture>> _spareTiles = {};
+
+  /// The most spare tiles kept per edge.
+  static const int maxSpareTiles = 2 * kPointShadowTilesPerLight;
+
+  // One depth attachment per tile edge, which every refresh clears. Kept for
+  // as long as the cache lives, as backends cache a framebuffer per color
+  // texture and a tile must keep the depth it was first rendered with (see
+  // [DirectionalShadowCache.tileDepth]).
+  final Map<int, gpu.Texture> _depths = {};
+
+  /// The depth attachment for tiles of edge [size], made by [make] the first
+  /// time.
+  gpu.Texture depthFor(int size, gpu.Texture Function() make) =>
+      _depths.putIfAbsent(size, make);
+
+  /// A spare tile texture of edge [size], or null to make one.
+  gpu.Texture? takeSpareTile(int size) {
+    final spares = _spareTiles[size];
+    if (spares == null || spares.isEmpty) return null;
+    return spares.removeLast();
+  }
+
+  void _release(LocalShadowCacheEntry entry) {
+    for (final tile in entry.tiles) {
+      if (tile == null) continue;
+      final spares = _spareTiles.putIfAbsent(entry.tileSize, () => []);
+      if (spares.length < maxSpareTiles) spares.add(tile);
+    }
+    entry.tiles.fillRange(0, entry.tiles.length, null);
+  }
+
   /// How many frames a light may go without casting before its tiles are
   /// released.
   static const int keepFrames = 60;
@@ -116,16 +150,17 @@ class LocalShadowCache {
       required int channelMask,
     }) {
       if (!enabled) {
-        _entries.remove(key);
+        final dropped = _entries.remove(key);
+        if (dropped != null) _release(dropped);
         return null;
       }
       final entry = _entries.putIfAbsent(key, LocalShadowCacheEntry.new);
       entry.lastUsedFrame = _frame;
       if (entry.tileSize != tileSize || entry.tiles.length != tileCount) {
+        _release(entry);
         entry.tiles
           ..clear()
           ..addAll(List<gpu.Texture?>.filled(tileCount, null));
-        entry.tileDepth = null;
         entry.tileSize = tileSize;
         entry.hasContent = false;
       }
@@ -185,18 +220,25 @@ class LocalShadowCache {
         );
       }
     }
-    _entries.removeWhere(
-      (_, entry) => _frame - entry.lastUsedFrame > keepFrames,
-    );
+    _entries.removeWhere((_, entry) {
+      if (_frame - entry.lastUsedFrame <= keepFrames) return false;
+      _release(entry);
+      return true;
+    });
     return LocalShadowCachePlan(
       spots: spotEntries,
       points: pointEntries,
       refreshes: refreshes,
+      cache: this,
     );
   }
 
   /// Releases every cached tile.
-  void clear() => _entries.clear();
+  void clear() {
+    _entries.clear();
+    _spareTiles.clear();
+    _depths.clear();
+  }
 
   static bool _sameMatrices(List<Matrix4> a, List<Matrix4> b) {
     if (a.length != b.length) return false;

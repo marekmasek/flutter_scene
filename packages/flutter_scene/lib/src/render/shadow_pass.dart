@@ -556,23 +556,28 @@ class ShadowPass extends RenderGraphPass {
   ) {
     for (final entry in plan.refreshes) {
       final size = entry.tileSize;
-      final depth = entry.tileDepth ??= gpu.gpuContext.createTexture(
-        gpu.StorageMode.deviceTransient,
+      final depth = plan.cache.depthFor(
         size,
-        size,
-        format: gpu.gpuContext.defaultDepthStencilFormat,
-        enableRenderTargetUsage: true,
-        enableShaderReadUsage: false,
+        () => gpu.gpuContext.createTexture(
+          gpu.StorageMode.deviceTransient,
+          size,
+          size,
+          format: gpu.gpuContext.defaultDepthStencilFormat,
+          enableRenderTargetUsage: true,
+          enableShaderReadUsage: false,
+        ),
       );
       final isPoint = entry.matrices.length == kPointShadowFaces;
       final deferred = deferredPipelineBuilds;
       for (var t = 0; t < entry.tiles.length; t++) {
-        final texture = entry.tiles[t] ??= gpu.gpuContext.createTexture(
-          gpu.StorageMode.devicePrivate,
-          size,
-          size,
-          format: gpu.PixelFormat.r32Float,
-        );
+        final texture = entry.tiles[t] ??=
+            plan.cache.takeSpareTile(size) ??
+            gpu.gpuContext.createTexture(
+              gpu.StorageMode.devicePrivate,
+              size,
+              size,
+              format: gpu.PixelFormat.r32Float,
+            );
         final commandBuffer = gpu.gpuContext.createCommandBuffer();
         final renderPass = commandBuffer.createRenderPass(
           gpu.RenderTarget.singleColor(

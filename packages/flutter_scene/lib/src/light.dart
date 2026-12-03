@@ -611,6 +611,7 @@ class PointLight {
     this.shadowCasterFaces = ShadowCasterFaces.front,
     this.channelMask = 0xFF,
     this.shadowCasterChannelMask = 0xFF,
+    this.cacheStaticShadows = false,
   }) : color = color ?? Vector3(1.0, 1.0, 1.0);
 
   /// Linear RGB color of the light.
@@ -692,6 +693,17 @@ class PointLight {
   /// Deliberately independent of [channelMask], the same way a spot's is.
   /// {@category Lighting and environment}
   int shadowCasterChannelMask;
+
+  /// Whether the static casters ([Node.shadowStatic]) of this light's shadow
+  /// are kept in tiles of their own between frames. Off by default.
+  ///
+  /// When on, the light renders its static casters only when it moves or
+  /// turns, its shadow parameters change, or a static caster changes, and
+  /// each frame copies them into the shadow atlas and draws only the dynamic
+  /// casters on top. That spares a still light its depth passes, at the cost
+  /// of the light's own copy of its atlas tiles in GPU memory (32-bit float
+  /// texels, kept while the light casts).
+  bool cacheStaticShadows;
 
   /// The far plane of the shadow faces: the light's [range], or a default
   /// reach when the range is infinite (mirrors [SpotLight]).
@@ -840,6 +852,7 @@ class SpotLight {
     this.shadowCasterFaces = ShadowCasterFaces.front,
     this.channelMask = 0xFF,
     this.shadowCasterChannelMask = 0xFF,
+    this.cacheStaticShadows = false,
   }) : color = color ?? Vector3(1.0, 1.0, 1.0),
        direction = direction ?? Vector3(0.0, -1.0, 0.0);
 
@@ -933,6 +946,17 @@ class SpotLight {
   /// from a spot takes clearing it here as well.
   /// {@category Lighting and environment}
   int shadowCasterChannelMask;
+
+  /// Whether the static casters ([Node.shadowStatic]) of this light's shadow
+  /// are kept in tiles of their own between frames. Off by default.
+  ///
+  /// When on, the light renders its static casters only when it moves or
+  /// turns, its shadow parameters change, or a static caster changes, and
+  /// each frame copies them into the shadow atlas and draws only the dynamic
+  /// casters on top. That spares a still light its depth passes, at the cost
+  /// of the light's own copy of its atlas tiles in GPU memory (32-bit float
+  /// texels, kept while the light casts).
+  bool cacheStaticShadows;
 
   /// The world -> clip matrix that renders and samples this spot's perspective
   /// shadow map, for a light at [worldPosition] aimed along [worldDirection]

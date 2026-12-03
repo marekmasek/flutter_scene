@@ -5,6 +5,7 @@ import 'package:vector_math/vector_math.dart';
 
 import 'package:flutter_scene/src/gpu/render_pass_compat.dart';
 import 'package:flutter_scene/src/light.dart';
+import 'package:flutter_scene/src/render/local_shadow_cache.dart';
 import 'package:flutter_scene/src/render/point_shadow.dart';
 import 'package:flutter_scene/src/render/render_graph.dart';
 import 'package:flutter_scene/src/render/render_scene.dart';
@@ -137,6 +138,7 @@ class ShadowPass extends RenderGraphPass {
     PointShadowFrame? pointShadows,
     ByteData? shadowUniform,
     ShadowCachePlan? cachePlan,
+    LocalShadowCachePlan? localCachePlan,
     SharedShadowAtlas? shared,
   }) : _renderScene = renderScene,
        _cascades = cascades,
@@ -149,6 +151,7 @@ class ShadowPass extends RenderGraphPass {
        _pointShadows = pointShadows,
        _shadowUniform = shadowUniform,
        _cachePlan = cachePlan,
+       _localCachePlan = localCachePlan,
        _shared = shared;
 
   final RenderScene _renderScene;
@@ -172,6 +175,7 @@ class ShadowPass extends RenderGraphPass {
   final SpotShadowFrame? _spotShadows;
   final PointShadowFrame? _pointShadows;
   final ShadowCachePlan? _cachePlan;
+  final LocalShadowCachePlan? _localCachePlan;
   final SharedShadowAtlas? _shared;
 
   Vector3 get _casterCameraPosition =>
@@ -214,6 +218,10 @@ class ShadowPass extends RenderGraphPass {
     final shared = _shared;
     final sharedAtlas = shared?.atlas;
     if (sharedAtlas != null) {
+      // The atlas is another view's, but tiles this view's plan found stale
+      // still render, so the cache holds what its entries claim.
+      final localPlan = _localCachePlan;
+      if (localPlan != null) _renderLocalStaticTiles(context, localPlan);
       context.blackboard.set(kShadowMapBlackboardKey, sharedAtlas);
       context.blackboard.set(kShadowAtlasLayoutBlackboardKey, shared!.layout);
       final info = shared.spotInfo;
@@ -230,6 +238,10 @@ class ShadowPass extends RenderGraphPass {
     final plan = _cachePlan;
     if (plan != null) {
       _renderStaticTiles(context, plan);
+    }
+    final localPlan = _localCachePlan;
+    if (localPlan != null) {
+      _renderLocalStaticTiles(context, localPlan);
     }
 
     final layout = _layout;
@@ -337,6 +349,19 @@ class ShadowPass extends RenderGraphPass {
     final spots = _spotShadows;
     if (spots != null) {
       for (var s = 0; s < spots.matrices.length; s++) {
+        final cached = localPlan?.spots[s];
+        if (cached != null) {
+          _encodeTileCopy(renderPass, layout.spotTiles[s], cached.tiles[0]!);
+          renderPass.setViewport(_viewport(layout.spotTiles[s]));
+          _encodeDynamicCasters(
+            renderPass,
+            context,
+            spots.matrices[s],
+            spots.casters[s].light.shadowCasterFaces,
+            spots.casterChannelMasks[s],
+          );
+          continue;
+        }
         renderTile(
           layout.spotTiles[s],
           spots.matrices[s],
@@ -352,17 +377,49 @@ class ShadowPass extends RenderGraphPass {
       // rather than six. The quadrant placement must stay in lockstep with the
       // shader's face -> atlas mapping (SamplePointShadow).
       for (var s = 0; s < pointFrame.casters.length; s++) {
+        final cached = localPlan?.points[s];
+        if (cached != null) {
+          // The cached tiles hold the static casters of every face; the
+          // dynamic ones draw over them face by face.
+          for (var t = 0; t < kPointShadowTilesPerLight; t++) {
+            _encodeTileCopy(
+              renderPass,
+              layout.pointTiles[s * kPointShadowTilesPerLight + t],
+              cached.tiles[t]!,
+            );
+          }
+          for (var f = 0; f < kPointShadowFaces; f++) {
+            final tile =
+                layout.pointTiles[s * kPointShadowTilesPerLight + f ~/ 4];
+            final q = pointFaceQuadrant(f, tile.size);
+            renderPass.setViewport(
+              gpu.Viewport(
+                x: tile.x + q.x,
+                y: tile.y + q.y,
+                width: q.size,
+                height: q.size,
+              ),
+            );
+            _encodeDynamicCasters(
+              renderPass,
+              context,
+              pointFrame.faceMatrix(s, f),
+              pointFrame.casters[s].light.shadowCasterFaces,
+              pointFrame.casterChannelMasks[s],
+            );
+          }
+          continue;
+        }
         for (var f = 0; f < kPointShadowFaces; f++) {
           final tile =
               layout.pointTiles[s * kPointShadowTilesPerLight + f ~/ 4];
-          final half = tile.size ~/ 2;
-          final q = f % 4;
+          final q = pointFaceQuadrant(f, tile.size);
           renderPass.setViewport(
             gpu.Viewport(
-              x: tile.x + (q & 1) * half,
-              y: tile.y + (q >> 1) * half,
-              width: half,
-              height: half,
+              x: tile.x + q.x,
+              y: tile.y + q.y,
+              width: q.size,
+              height: q.size,
             ),
           );
           final encoder = ShadowEncoder(
@@ -458,6 +515,104 @@ class ShadowPass extends RenderGraphPass {
       _renderScene.cull(encoder.frustum, encoder.submitCulled);
       encoder.flush();
       rendererSubmissions.submit(commandBuffer);
+      // A sliced warm-up skipped some of its casters, so render it again on
+      // the next frame rather than reuse it.
+      if (deferredPipelineBuilds > deferred) entry.hasContent = false;
+    }
+  }
+
+  /// Draws the scene's dynamic (not `shadowStatic`) casters from [matrix]
+  /// into the pass's current viewport, over a cached tile's static content.
+  /// Like the cascades' composite, it walks the flat item list rather than
+  /// the spatial structure, as dynamic casters are typically few.
+  void _encodeDynamicCasters(
+    gpu.RenderPass renderPass,
+    RenderGraphContext context,
+    Matrix4 matrix,
+    ShadowCasterFaces faces,
+    int casterChannelMask,
+  ) {
+    final encoder = ShadowEncoder(
+      renderPass,
+      context.transientsBuffer,
+      matrix,
+      _casterCameraPosition,
+      faces,
+      filter: ShadowCasterFilter.dynamicOnly,
+      casterChannelMask: casterChannelMask,
+    );
+    for (final item in _renderScene.items) {
+      encoder.submit(item);
+    }
+    encoder.flush();
+  }
+
+  /// Renders the static casters of the spot and point lights whose cached
+  /// tiles went stale, each tile in a command buffer of its own submitted
+  /// before the atlas's, as [_renderStaticTiles] does for the cascades.
+  void _renderLocalStaticTiles(
+    RenderGraphContext context,
+    LocalShadowCachePlan plan,
+  ) {
+    for (final entry in plan.refreshes) {
+      final size = entry.tileSize;
+      final depth = entry.tileDepth ??= gpu.gpuContext.createTexture(
+        gpu.StorageMode.deviceTransient,
+        size,
+        size,
+        format: gpu.gpuContext.defaultDepthStencilFormat,
+        enableRenderTargetUsage: true,
+        enableShaderReadUsage: false,
+      );
+      final isPoint = entry.matrices.length == kPointShadowFaces;
+      final deferred = deferredPipelineBuilds;
+      for (var t = 0; t < entry.tiles.length; t++) {
+        final texture = entry.tiles[t] ??= gpu.gpuContext.createTexture(
+          gpu.StorageMode.devicePrivate,
+          size,
+          size,
+          format: gpu.PixelFormat.r32Float,
+        );
+        final commandBuffer = gpu.gpuContext.createCommandBuffer();
+        final renderPass = commandBuffer.createRenderPass(
+          gpu.RenderTarget.singleColor(
+            gpu.ColorAttachment(
+              texture: texture,
+              clearValue: Vector4(1.0, 1.0, 1.0, 1.0),
+            ),
+            depthStencilAttachment: gpu.DepthStencilAttachment(
+              texture: depth,
+              depthClearValue: 1.0,
+            ),
+          ),
+        );
+        final faces = isPoint
+            ? [
+                for (var f = 0; f < kPointShadowFaces; f++)
+                  if (f ~/ 4 == t) f,
+              ]
+            : const [0];
+        for (final f in faces) {
+          if (isPoint) {
+            final q = pointFaceQuadrant(f, size);
+            renderPass.setViewport(
+              gpu.Viewport(x: q.x, y: q.y, width: q.size, height: q.size),
+            );
+          }
+          final encoder = ShadowEncoder(
+            renderPass,
+            context.transientsBuffer,
+            entry.matrices[f],
+            _casterCameraPosition,
+            entry.casterFaces,
+            filter: ShadowCasterFilter.staticOnly,
+            casterChannelMask: entry.casterChannelMask,
+          );
+          _renderScene.cull(encoder.frustum, encoder.submitCulled);
+          encoder.flush();
+        }
+        rendererSubmissions.submit(commandBuffer);
+      }
       // A sliced warm-up skipped some of its casters, so render it again on
       // the next frame rather than reuse it.
       if (deferredPipelineBuilds > deferred) entry.hasContent = false;

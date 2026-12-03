@@ -109,6 +109,7 @@ import 'render/dof_pass.dart';
 import 'material/shadow_catcher_material.dart';
 import 'render/shadow_catcher_bake_pass.dart';
 import 'render/shadow_cache.dart';
+import 'render/local_shadow_cache.dart';
 import 'render/shadow_atlas_layout.dart';
 import 'render/shadow_pass.dart';
 import 'render/shadow_receiver_culling.dart';
@@ -1001,6 +1002,7 @@ base class Scene implements SceneGraph {
     _punctualLightBuffer.releaseTextures();
     _autoExposureState = null;
     _directionalShadowCache = null;
+    _localShadowCache = null;
     _ssgiHistoryColor = null;
     _ssgiHistoryViewProjection = null;
     _probeCapturePool?.clear();
@@ -2090,6 +2092,11 @@ base class Scene implements SceneGraph {
   // first frame any visible caster is `shadowStatic` and dropped when none
   // are (or the light stops casting). See DirectionalShadowCache.
   DirectionalShadowCache? _directionalShadowCache;
+
+  // Cross-frame cache for the static casters of the spot and point lights
+  // that ask for it (cacheStaticShadows), created the first frame one casts
+  // with static casters in the scene. See LocalShadowCache.
+  LocalShadowCache? _localShadowCache;
 
   @override
   void add(Node child) {
@@ -4308,6 +4315,30 @@ base class Scene implements SceneGraph {
       spotShadowFrame,
       pointShadowFrame,
     );
+    // Spot and point lights that cache their static casters keep them in
+    // tiles of their own (see LocalShadowCache); without static casters there
+    // is nothing to keep.
+    LocalShadowCachePlan? localShadowCachePlan;
+    if (shadowAtlas != null &&
+        hasStaticShadowCasters &&
+        (spotShadowFrame != null || pointShadowFrame != null)) {
+      final plan = (_localShadowCache ??= LocalShadowCache()).plan(
+        spots: spotShadowFrame,
+        points: pointShadowFrame,
+        spotTileSizes: spotTileSizes(
+          shadowAtlas,
+          spotShadowFrame?.casters.length ?? 0,
+        ),
+        pointTileSizes: pointTileSizes(
+          shadowAtlas,
+          pointShadowFrame?.casters.length ?? 0,
+        ),
+        staticSignature: staticShadowSignature,
+      );
+      if (!plan.isEmpty) localShadowCachePlan = plan;
+    } else if (!hasStaticShadowCasters) {
+      _localShadowCache = null;
+    }
     if (shadowAtlas != null &&
         (cascades.isNotEmpty ||
             spotShadowFrame != null ||
@@ -4328,6 +4359,7 @@ base class Scene implements SceneGraph {
           spotShadows: spotShadowFrame,
           pointShadows: pointShadowFrame,
           cachePlan: shadowCachePlan,
+          localCachePlan: localShadowCachePlan,
           shared:
               groupShadows?.atlas ??
               (cascades.isEmpty &&

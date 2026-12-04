@@ -162,13 +162,17 @@ class DirectionalShadowCache {
       final entry = _entries[i];
       final center = ideal.center ?? Vector3.zero();
       // A tile is reusable while the ideal sphere still fits inside its
-      // slack box; the radius only changes with camera/shadow parameters.
+      // slack box, and is not so much smaller that the tile wastes its
+      // resolution. The radius changes with the camera's projection (an
+      // orthographic zoom changes it every frame), so a small change keeps
+      // the tile too.
       final directionCos = entry.direction.dot(dir);
       final fits =
           entry.hasContent &&
           directionCos >= _minDirectionLagCos &&
-          (ideal.radius - entry.radius).abs() <= entry.radius * 1e-3 &&
-          (center - entry.center).length <= entry.radius * (slackFactor - 1.0);
+          ideal.radius * slackFactor >= entry.radius &&
+          (center - entry.center).length + ideal.radius <=
+              entry.radius * slackFactor;
       final stale =
           entry.renderedSignature != staticSignature ||
           entry.direction.distanceToSquared(dir) > 1e-10;

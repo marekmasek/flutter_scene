@@ -76,6 +76,38 @@ void main() {
     expect(p.refreshes.single.cascadeIndex, 0);
   });
 
+  test('a cascade a little larger or smaller keeps its tile', () {
+    plan(idealCascades());
+    // An orthographic zoom changes every cascade's radius a little.
+    final p = plan([
+      cascade(Vector3(0, 0, 5), 6.5, 10.0),
+      cascade(Vector3(0, 0, 20), 23.0, 45.0),
+    ]);
+    expect(p.refreshes, isEmpty);
+    // Sampled through the tile as rendered.
+    expect(p.cascades[0].radius, 6.0);
+  });
+
+  test('a cascade outgrowing its tile, or far smaller, renders again', () {
+    plan(idealCascades());
+    final p = plan([
+      cascade(Vector3(0, 0, 5), 7.0, 10.0), // past the 15% slack
+      cascade(Vector3(0, 0, 20), 20.0, 45.0), // under 1 / 1.15 of it
+    ]);
+    expect(p.refreshes.length, 2);
+    expect(p.cascades[0].radius, 7.0);
+  });
+
+  test('a larger cascade fits less drift', () {
+    plan(idealCascades());
+    // 6.5 + 0.6 is past 6 * 1.15.
+    final p = plan([
+      cascade(Vector3(0.6, 0, 5), 6.5, 10.0),
+      idealCascades()[1],
+    ]);
+    expect(p.refreshes.single.cascadeIndex, 0);
+  });
+
   test('content changes refresh amortized, nearest cascade first', () {
     plan(idealCascades());
     final p1 = plan(idealCascades(), signature: 2);
